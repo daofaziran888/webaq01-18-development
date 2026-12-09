@@ -37,27 +37,7 @@
       </span>
     </p>
 
-    <!-- 跨模块关联面板 -->
-    <div v-if="showCrossPanel && crossModules.length > 0" class="cross-panel" data-testid="cross-panel">
-      <h4>跨模块关联数据</h4>
-      <div v-for="mod in crossModules" :key="mod.moduleKey" class="cross-section">
-        <h5>{{ mod.label }} ({{ mod.rows.length }} 条)</h5>
-        <table v-if="mod.rows.length > 0" class="data-table compact">
-          <thead>
-            <tr>
-              <th v-for="col in mod.columns" :key="col">{{ col }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(r, i) in mod.rows.slice(0, 5)" :key="i">
-              <td v-for="col in mod.columns" :key="col">{{ r[col] ?? '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <p v-else class="cross-empty">暂无关联数据</p>
-      </div>
-    </div>
-
+    <!-- 查询条件放在关联面板之前：展开联测视图不会把「查询」按钮向下挤动 -->
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -66,6 +46,40 @@
       <button class="btn" data-testid="query" type="submit">查询</button>
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
+
+    <!-- 跨模块关联面板 / 断面综合监测联测视图 -->
+    <div
+      v-if="showCrossPanel && (props.moduleKey === 'flow' || crossModules.length > 0)"
+      class="cross-panel"
+      data-testid="cross-panel"
+    >
+      <SectionJointBoard
+        v-if="props.moduleKey === 'flow'"
+        :initial-section="flowSection"
+        :refresh-tick="boardTick"
+        embedded
+        @changed="onJointBoardChanged"
+      />
+      <template v-else>
+        <h4>跨模块关联数据</h4>
+        <div v-for="mod in crossModules" :key="mod.moduleKey" class="cross-section">
+          <h5>{{ mod.label }} ({{ mod.rows.length }} 条)</h5>
+          <table v-if="mod.rows.length > 0" class="data-table compact">
+            <thead>
+              <tr>
+                <th v-for="col in mod.columns" :key="col">{{ col }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(r, i) in mod.rows.slice(0, 5)" :key="i">
+                <td v-for="col in mod.columns" :key="col">{{ r[col] ?? '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-else class="cross-empty">暂无关联数据</p>
+        </div>
+      </template>
+    </div>
 
     <div class="table-scroll"><table class="data-table">
       <thead>
@@ -126,6 +140,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import {
   createEntry,
@@ -135,7 +150,8 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { allRows } from '@/data/local-store'
+import { allRows, listRows } from '@/data/local-store'
+import SectionJointBoard from '@/components/SectionJointBoard.vue'
 
 // 跨模块消费者
 import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
@@ -144,7 +160,6 @@ import { checkNoiseAndAlert } from '@/domain/noise'
 import { checkAirAndAlert } from '@/domain/air'
 import { createAuditForLabReport } from '@/domain/lab'
 import { checkCalibrationAndAlert, updateDeviceOnCalibration } from '@/domain/calibration'
-import { sectionMonitoringSnapshot } from '@/domain/flow'
 import { buildSampleTrace, suggestCalibrationForSample } from '@/domain/transfer'
 import { createHandoverTodoForOverdueDevice } from '@/domain/device'
 import { createHandoverOnAlertConfirm } from '@/domain/alert'
@@ -153,8 +168,10 @@ import { handoverSummaryForPerson, generateHandoverPatrolReminder } from '@/doma
 import { rejectAuditAndRevert } from '@/domain/audit'
 import { planktonEcologicalIndicator } from '@/domain/plankton'
 import { sedimentFlowJointTrend } from '@/domain/sediment'
+import { syncRetestFromSedimentRow } from '@/domain/section-retest'
 
 const props = defineProps<{ moduleKey: string }>()
+const route = useRoute()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
@@ -166,6 +183,9 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+// 流量页联测视图当前展开的断面；看板内部也可切换其它断面。
+const flowSection = ref(String(route.query.section ?? ''))
+const boardTick = ref(0)
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
@@ -243,19 +263,10 @@ function buildCrossPanelData() {
       ]
     }
   } else if (props.moduleKey === 'flow') {
-    const confirmedFlow = rows.value.find((r) => r.status === '已确认')
-    if (confirmedFlow) {
-      const section = String(confirmedFlow['断面编号'] || '')
-      const snap = sectionMonitoringSnapshot(section)
-      crossModules.value = [
-        {
-          moduleKey: 'summary',
-          label: `断面 ${section} 综合监测`,
-          columns: [],
-          rows: [],
-        },
-      ]
-    }
+    // 联测视图由 SectionJointBoard 直接聚合真实的水质/底泥/补测数据；
+    // 这里只确定默认展开的断面（路由 query > 筛选断面 > 首条已确认流量）。
+    crossModules.value = []
+    flowSection.value = pickFlowSection(rows.value)
   } else if (props.moduleKey === 'transfer') {
     const confirmedTransfer = rows.value.find((r) => r.status === '已确认')
     if (confirmedTransfer) {
@@ -285,6 +296,26 @@ function buildCrossPanelData() {
       ]
     }
   }
+}
+
+/** 选择流量页联测视图默认展开的断面：路由 query > 断面筛选 > 首条已确认流量。 */
+function pickFlowSection(list: EntryRow[]): string {
+  const querySection = String(route.query.section ?? '').trim()
+  if (querySection) return querySection
+  const filterSection = String(filters.value['断面编号'] ?? '').trim()
+  if (filterSection) {
+    const hit = list.find((r) => String(r['断面编号'] ?? '').includes(filterSection))
+    return hit ? String(hit['断面编号'] ?? '') : filterSection
+  }
+  const confirmed = list.find((r) => r.status === '已确认')
+  const target = confirmed ?? list[0]
+  return target ? String(target['断面编号'] ?? '') : ''
+}
+
+/** 联测看板内办理动作完成后，同步刷新工作台列表与看板数据。 */
+function onJointBoardChanged() {
+  boardTick.value += 1
+  void reload()
 }
 
 const stats = computed(() => [
@@ -350,6 +381,7 @@ async function runActionWithSideEffect(action: string, row: EntryRow) {
 
     await reload()
     if (showCrossPanel.value) buildCrossPanelData()
+    boardTick.value += 1
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
@@ -426,6 +458,15 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
   if (props.moduleKey === 'handover' && action === '确认交班') {
     const { message } = generateHandoverPatrolReminder(row)
     notes.push(message)
+  }
+
+  // 底泥记录原生动作（记录底泥 / 提交确认）→ 回写对应断面补测单与断面待办
+  if (props.moduleKey === 'sediment' && (action === '记录底泥' || action === '提交确认')) {
+    const freshRow = listRows('sediment').find((r) => Number(r.id) === Number(row.id))
+    if (freshRow) {
+      const sync = syncRetestFromSedimentRow(freshRow)
+      if (sync.message) notes.push(sync.message)
+    }
   }
 
   return notes.join('；')
